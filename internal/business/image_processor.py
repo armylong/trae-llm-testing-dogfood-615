@@ -1,7 +1,20 @@
 # image_processor.py（增强版本）
 import os
-from PIL import Image, ImageEnhance, ImageOps
+from PIL import Image, ImageEnhance, ImageOps, ImageDraw, ImageFont
+import math
 import argparse
+
+def parse_watermark_color(color_str):
+    """解析水印颜色字符串为RGB元组，格式：R,G,B"""
+    if not color_str:
+        return (255, 255, 255)
+    try:
+        r, g, b = map(int, color_str.split(','))
+        if not (0 <= r <= 255 and 0 <= g <= 255 and 0 <= b <= 255):
+            raise ValueError
+        return (r, g, b)
+    except:
+        raise ValueError(f'颜色格式应为 R,G,B，如 255,255,255（当前：{color_str}）')
 
 class ImageBatchProcessor:
     """基础图片批量处理器：支持缩放、灰度化、增强、格式转换、去阴影"""
@@ -51,6 +64,8 @@ class ImageBatchProcessor:
             return f"{name}_removeshadow{ext}"
         elif process_type == "fix-orientation":
             return f"{name}_fixorientation{ext}"
+        elif process_type == "watermark":
+            return f"{name}_watermark{ext}"
         else:
             return f"{name}_{process_type}{ext}"
 
@@ -188,7 +203,125 @@ class ImageBatchProcessor:
             self.stats["failed"].append(f"{img_path} - 阴影去除失败：{str(e)}")
             return None
 
-    def process(self, process_type, resize_w=800, resize_h=600, scale=None, brightness=1.0, contrast=1.0, target_format="jpg"):
+    def watermark_image(self, img_path, text, position="center", size=30, opacity=0.5, color=(255, 255, 255), rotation=0):
+        """添加文字水印"""
+        try:
+            # 参数验证
+            if not text:
+                raise ValueError("水印文字不能为空")
+            
+            if not (0 <= opacity <= 1):
+                raise ValueError(f"透明度必须在0~1范围内（当前：{opacity}）")
+            
+            if not (0 <= rotation <= 360):
+                raise ValueError(f"旋转角度必须在0~360度范围内（当前：{rotation}）")
+            
+            valid_positions = ["top-left", "top-right", "bottom-left", "bottom-right", "center"]
+            if position not in valid_positions:
+                raise ValueError(f"位置必须是{valid_positions}之一（当前：{position}）")
+            
+            # 解析颜色参数（支持字符串和元组两种格式）
+            if isinstance(color, str):
+                color = parse_watermark_color(color)
+            
+            img = Image.open(img_path)
+            
+            # 确保图片为RGBA模式以支持透明度
+            if img.mode != "RGBA":
+                img = img.convert("RGBA")
+            
+            # 创建透明图层用于绘制水印
+            watermark_layer = Image.new("RGBA", img.size, (255, 255, 255, 0))
+            draw = ImageDraw.Draw(watermark_layer)
+            
+            # 尝试加载系统字体，失败则使用默认字体
+            try:
+                font = ImageFont.truetype("arial.ttf", size)
+            except IOError:
+                try:
+                    font = ImageFont.truetype("DejaVuSans.ttf", size)
+                except IOError:
+                    font = ImageFont.load_default(size)
+            
+            # 获取文字边界框
+            text_bbox = draw.textbbox((0, 0), text, font=font)
+            text_width = text_bbox[2] - text_bbox[0]
+            text_height = text_bbox[3] - text_bbox[1]
+            
+            # 创建文字图像（大小略大以容纳旋转）
+            diagonal = int(math.sqrt(text_width ** 2 + text_height ** 2)) + 20
+            text_img = Image.new("RGBA", (diagonal, diagonal), (255, 255, 255, 0))
+            text_draw = ImageDraw.Draw(text_img)
+            
+            # 在文字图像中心绘制文字（带黑边效果）
+            text_x = (diagonal - text_width) // 2
+            text_y = (diagonal - text_height) // 2
+            
+            # 绘制黑边（通过多次偏移绘制实现）
+            stroke_color = (0, 0, 0)
+            text_color_with_opacity = color + (int(255 * opacity),)
+            stroke_color_with_opacity = stroke_color + (int(255 * opacity),)
+            
+            # 8方向描边
+            stroke_width = 2
+            for x_offset in range(-stroke_width, stroke_width + 1):
+                for y_offset in range(-stroke_width, stroke_width + 1):
+                    if x_offset != 0 or y_offset != 0:
+                        text_draw.text(
+                            (text_x + x_offset, text_y + y_offset),
+                            text,
+                            font=font,
+                            fill=stroke_color_with_opacity
+                        )
+            
+            # 绘制主体文字
+            text_draw.text(
+                (text_x, text_y),
+                text,
+                font=font,
+                fill=text_color_with_opacity
+            )
+            
+            # 旋转文字图像（使用负角度实现顺时针旋转）
+            rotated_text = text_img.rotate(-rotation, expand=True, resample=Image.Resampling.BILINEAR)
+            rotated_width, rotated_height = rotated_text.size
+            
+            # 根据位置计算水印坐标
+            img_width, img_height = img.size
+            margin = 20  # 边距
+            
+            if position == "top-left":
+                x = margin
+                y = margin
+            elif position == "top-right":
+                x = img_width - rotated_width - margin
+                y = margin
+            elif position == "bottom-left":
+                x = margin
+                y = img_height - rotated_height - margin
+            elif position == "bottom-right":
+                x = img_width - rotated_width - margin
+                y = img_height - rotated_height - margin
+            else:  # center
+                x = (img_width - rotated_width) // 2
+                y = (img_height - rotated_height) // 2
+            
+            # 确保水印不超出边界
+            x = max(0, min(x, img_width - rotated_width))
+            y = max(0, min(y, img_height - rotated_height))
+            
+            # 将旋转后的文字粘贴到水印图层
+            watermark_layer.paste(rotated_text, (x, y), rotated_text)
+            
+            # 合并图层
+            result_img = Image.alpha_composite(img, watermark_layer)
+            
+            return result_img
+        except Exception as e:
+            self.stats["failed"].append(f"{img_path} - 添加水印失败：{str(e)}")
+            return None
+
+    def process(self, process_type, resize_w=800, resize_h=600, scale=None, brightness=1.0, contrast=1.0, target_format="jpg", watermark_text="", watermark_position="center", watermark_size=30, watermark_opacity=0.5, watermark_color=(255, 255, 255), watermark_rotation=0):
         """批量处理图片"""
         # 支持的图片格式
         supported_formats = (".jpg", ".jpeg", ".png", ".bmp", ".gif")
@@ -234,6 +367,18 @@ class ImageBatchProcessor:
                 processed_img = Image.open(img_path)
                 if processed_img:
                     new_filename = self._get_processed_filename(filename, process_type)
+            elif process_type == "watermark":
+                processed_img = self.watermark_image(
+                    img_path,
+                    text=watermark_text,
+                    position=watermark_position,
+                    size=watermark_size,
+                    opacity=watermark_opacity,
+                    color=watermark_color,
+                    rotation=watermark_rotation
+                )
+                if processed_img:
+                    new_filename = self._get_processed_filename(filename, process_type)
             else:
                 self.stats["failed"].append(f"{img_path} - 不支持的处理类型：{process_type}")
                 continue
@@ -243,6 +388,9 @@ class ImageBatchProcessor:
                 save_path = os.path.join(self.output_dir, new_filename)
                 # 根据格式选择保存参数
                 if new_filename.lower().endswith((".jpg", ".jpeg")):
+                    # JPG不支持透明通道，需要转换为RGB模式
+                    if processed_img.mode == "RGBA":
+                        processed_img = processed_img.convert("RGB")
                     processed_img.save(save_path, quality=95, subsampling=0)
                 else:
                     processed_img.save(save_path)
