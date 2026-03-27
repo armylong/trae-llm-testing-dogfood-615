@@ -1,7 +1,7 @@
 # image_processor.py（增强版本）
 import os
-from PIL import Image, ImageEnhance, ImageOps
-import argparse
+import math
+from PIL import Image, ImageEnhance, ImageOps, ImageDraw, ImageFont
 
 class ImageBatchProcessor:
     """基础图片批量处理器：支持缩放、灰度化、增强、格式转换、去阴影"""
@@ -51,6 +51,8 @@ class ImageBatchProcessor:
             return f"{name}_removeshadow{ext}"
         elif process_type == "fix-orientation":
             return f"{name}_fixorientation{ext}"
+        elif process_type == "watermark":
+            return f"{name}_watermark{ext}"
         else:
             return f"{name}_{process_type}{ext}"
 
@@ -188,22 +190,111 @@ class ImageBatchProcessor:
             self.stats["failed"].append(f"{img_path} - 阴影去除失败：{str(e)}")
             return None
 
-    def process(self, process_type, resize_w=800, resize_h=600, scale=None, brightness=1.0, contrast=1.0, target_format="jpg"):
+    def watermark_image(self, img_path, text="Watermark", position="bottom-right", font_size=36, opacity=0.5, color=(255, 255, 255), rotation=0):
+        """添加文字水印"""
+        try:
+            if not (0 <= opacity <= 1):
+                raise ValueError(f"透明度值必须在0~1范围内（当前：{opacity}）")
+            if not (0 <= rotation <= 360):
+                raise ValueError(f"旋转角度必须在0~360度范围内（当前：{rotation}）")
+            
+            img = Image.open(img_path)
+            
+            if img.mode != "RGBA":
+                img = img.convert("RGBA")
+            
+            width, height = img.size
+            
+            try:
+                font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", font_size)
+            except:
+                try:
+                    font = ImageFont.truetype("/usr/share/fonts/truetype/freefont/FreeSans.ttf", font_size)
+                except:
+                    font = ImageFont.load_default()
+            
+            temp_img = Image.new("RGBA", img.size, (0, 0, 0, 0))
+            draw = ImageDraw.Draw(temp_img)
+            
+            bbox = draw.textbbox((0, 0), text, font=font)
+            text_width = bbox[2] - bbox[0]
+            text_height = bbox[3] - bbox[1]
+            
+            rotated_text = Image.new("RGBA", (text_width + 10, text_height + 10), (0, 0, 0, 0))
+            rotated_draw = ImageDraw.Draw(rotated_text)
+            
+            outline_color = (0, 0, 0, int(255 * opacity))
+            for adj_x in range(-2, 3):
+                for adj_y in range(-2, 3):
+                    if adj_x != 0 or adj_y != 0:
+                        rotated_draw.text((5 + adj_x, 5 + adj_y), text, font=font, fill=outline_color)
+            
+            text_color = (color[0], color[1], color[2], int(255 * opacity))
+            rotated_draw.text((5, 5), text, font=font, fill=text_color)
+            
+            if rotation != 0:
+                rotated_text = rotated_text.rotate(-rotation, expand=True, center=(rotated_text.width // 2, rotated_text.height // 2))
+            
+            rotated_width, rotated_height = rotated_text.size
+            
+            margin = 20
+            max_x = width - rotated_width - margin
+            max_y = height - rotated_height - margin
+            
+            if max_x < margin or max_y < margin:
+                scale = min((width - 2 * margin) / rotated_width, (height - 2 * margin) / rotated_height)
+                if scale < 1:
+                    new_rotated_width = int(rotated_width * scale)
+                    new_rotated_height = int(rotated_height * scale)
+                    rotated_text = rotated_text.resize((new_rotated_width, new_rotated_height), Image.Resampling.LANCZOS)
+                    rotated_width, rotated_height = rotated_text.size
+                    max_x = width - rotated_width - margin
+                    max_y = height - rotated_height - margin
+            
+            if position == "top-left":
+                x = margin
+                y = margin
+            elif position == "top-right":
+                x = max_x
+                y = margin
+            elif position == "bottom-left":
+                x = margin
+                y = max_y
+            elif position == "bottom-right":
+                x = max_x
+                y = max_y
+            elif position == "center":
+                x = (width - rotated_width) // 2
+                y = (height - rotated_height) // 2
+            else:
+                x = max_x
+                y = max_y
+            
+            x = max(margin, min(x, width - rotated_width - margin))
+            y = max(margin, min(y, height - rotated_height - margin))
+            
+            watermarked = Image.new("RGBA", img.size, (0, 0, 0, 0))
+            watermarked.paste(rotated_text, (int(x), int(y)), rotated_text)
+            
+            result = Image.alpha_composite(img, watermarked)
+            
+            return result
+        except Exception as e:
+            self.stats["failed"].append(f"{img_path} - 水印添加失败：{str(e)}")
+            return None
+
+    def process(self, process_type, resize_w=800, resize_h=600, scale=None, brightness=1.0, contrast=1.0, target_format="jpg", watermark_text="Watermark", watermark_position="bottom-right", watermark_size=36, watermark_opacity=0.5, watermark_color="255,255,255", watermark_rotation=0):
         """批量处理图片"""
-        # 支持的图片格式
         supported_formats = (".jpg", ".jpeg", ".png", ".bmp", ".gif")
         
-        # 遍历输入目录
         for filename in os.listdir(self.input_dir):
             self.stats["total"] += 1
             img_path = os.path.join(self.input_dir, filename)
             
-            # 仅处理图片文件
             if not filename.lower().endswith(supported_formats):
                 self.stats["failed"].append(f"{img_path} - 非图片文件，跳过")
                 continue
             
-            # 执行处理
             processed_img = None
             new_filename = None
             
@@ -223,7 +314,6 @@ class ImageBatchProcessor:
                 processed_img = self.convert_image(img_path, target_format)
                 if processed_img:
                     new_filename = self._get_processed_filename(filename, process_type, target_format=target_format)
-                    # 修改扩展名
                     name, _ = os.path.splitext(new_filename)
                     new_filename = f"{name}.{target_format.lower()}"
             elif process_type == "remove-shadow":
@@ -234,21 +324,35 @@ class ImageBatchProcessor:
                 processed_img = Image.open(img_path)
                 if processed_img:
                     new_filename = self._get_processed_filename(filename, process_type)
+            elif process_type == "watermark":
+                try:
+                    color_parts = watermark_color.split(",")
+                    if len(color_parts) == 3:
+                        color = tuple(int(c.strip()) for c in color_parts)
+                    else:
+                        color = (255, 255, 255)
+                except:
+                    color = (255, 255, 255)
+                
+                processed_img = self.watermark_image(img_path, watermark_text, watermark_position, watermark_size, watermark_opacity, color, watermark_rotation)
+                if processed_img:
+                    new_filename = self._get_processed_filename(filename, process_type)
             else:
                 self.stats["failed"].append(f"{img_path} - 不支持的处理类型：{process_type}")
                 continue
             
-            # 保存处理后的图片
             if processed_img and new_filename:
                 save_path = os.path.join(self.output_dir, new_filename)
-                # 根据格式选择保存参数
                 if new_filename.lower().endswith((".jpg", ".jpeg")):
+                    if processed_img.mode == "RGBA":
+                        background = Image.new("RGB", processed_img.size, (255, 255, 255))
+                        background.paste(processed_img, mask=processed_img.split()[3])
+                        processed_img = background
                     processed_img.save(save_path, quality=95, subsampling=0)
                 else:
                     processed_img.save(save_path)
                 self.stats["success"] += 1
 
-        # 输出统计报告
         print("===== 处理报告 =====")
         print(f"总文件数：{self.stats['total']}")
         print(f"成功数：{self.stats['success']}")
